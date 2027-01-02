@@ -27,8 +27,7 @@ import {
   serverInfoOf,
   serverTextRedactor,
   type McpServerInfo,
-  type ServerTextRedactor,
-} from './protocol-family.js';
+  type ServerTextRedactor, type Redaction } from './protocol-family.js';
 
 import type {
   McplServerConfig,
@@ -210,12 +209,22 @@ export class McplProtocolVersionError extends Error {
   }
 }
 
-function protocolVersionRejection(config: McplServerConfig, error: { code: number; message?: unknown; data?: unknown }): McplProtocolVersionError {
+/** What an error answer's `message` off the wire is: words, nothing (missing
+ *  or blank), or a value that isn't text. */
+export function wireMessageKind(message: unknown): 'text' | 'none' | 'not-text' {
+  if (typeof message === 'string') return message.trim() ? 'text' : 'none';
+  return message === undefined || message === null ? 'none' : 'not-text';
+}
+
+function protocolVersionRejection(
+  config: McplServerConfig,
+  error: { code: number; message?: unknown; data?: unknown },
+  redact: Redaction,
+): McplProtocolVersionError {
   const id = config.id;
   // The server's words and data, redacted before they're bounded or kept:
-  // the error goes to the host. One build for all of them, so a
+  // the error goes to the host. The caller builds the redactor, so a
   // configuration that can't be read is read once.
-  const redact = serverTextRedactor(config).now();
   const data = redactedData(error.data, redact) as { supported?: unknown } | undefined;
   const supported = Array.isArray(data?.supported) && data.supported.every((v) => typeof v === 'string')
     ? (data.supported as string[])
@@ -227,8 +236,14 @@ function protocolVersionRejection(config: McplServerConfig, error: { code: numbe
     `MCPL server "${id}" does not support MCP ${MCP_PROTOCOL_VERSION}` +
       // The server's message can be any JSON value, and only a string is
       // words: it's redacted, then trimmed and bounded, as the initialize
-      // error is. Any other value, or a blank one, reads as no reason.
-      (supported ? ` (it supports: ${boundedForLog(supported.join(', ')) || 'none listed'}).` : ` (${(typeof error.message === 'string' ? boundedForLog(redact(error.message).trim()) : '') || 'the server gave no reason'}).`) +
+      // error is. A blank or missing one reads as no reason; any other value
+      // is in the caller's log line.
+      (supported
+        ? ` (it supports: ${boundedForLog(supported.join(', ')) || 'none listed'}).`
+        : ` (${wireMessageKind(error.message) === 'not-text'
+          ? "its message wasn't text, so it is in the log"
+          : (typeof error.message === 'string' ? boundedForLog(redact(error.message).trim()) : '') ||
+            (data === undefined || data === null ? 'the server gave no reason' : 'the server sent data but no message, so it is in the log')}).`) +
       modernHint,
     'rejected',
     null,
@@ -1485,33 +1500,41 @@ export class McplServerConnection extends EventEmitter {
             // text in an error the host gets, so it's redacted, then trimmed
             // and bounded as errors.ts says: a cut or a replaced character
             // first would leave part of a credential the redactor can't match.
-            if (msg.error.code === UNSUPPORTED_PROTOCOL_VERSION_CODE) {
-              reject(protocolVersionRejection(config, msg.error));
-              return;
-            }
-            const message: unknown = msg.error.message;
+            // JSON-RPC says `error` is an object. A bare value (a string, a
+            // number, an array) is the server's only words, so all of it
+            // goes to the log.
+            const answer: unknown = msg.error;
+            const bare = typeof answer !== 'object' || Array.isArray(answer);
+            const { code, message, data } = (bare ? {} : answer) as { code?: unknown; message?: unknown; data?: unknown };
             const redact = serverTextRedactor(config).now();
             const said = typeof message === 'string' ? boundedForLog(redact(message).trim()) : '';
-            const code: unknown = msg.error.code;
+            const codeNote = typeof code === 'number' ? ` (code ${code})` : '';
             // A message that's present but isn't text (an object, say) isn't
-            // "nothing": it goes to the log, as for a request's error answer.
-            const notText = !said && message !== undefined && message !== null && typeof message !== 'string';
-            const saidNothing = notText
-              ? `the server's error message wasn't text, so it is in the log${typeof code === 'number' ? ` (code ${code})` : ''}`
-              : `the server answered without saying what went wrong${typeof code === 'number' ? ` (code ${code})` : ''}`;
+            // "nothing", and neither is detail sent only in `data`: both go
+            // to the log, as for a request's error answer.
+            const hasData = data !== undefined && data !== null;
+            const saidNothing = bare || wireMessageKind(message) === 'not-text'
+              ? `the server's error message wasn't text, so it is in the log${codeNote}`
+              : hasData
+                ? `the server sent data but no message, so it is in the log${codeNote}`
+                : `the server answered without saying what went wrong${codeNote}`;
             // Settled before its log line, and the line guarded: cleanup()
             // has cleared the timeout, so nothing else would settle the
             // handshake, and a host's logger can throw (see the request path
             // in handleResponse).
-            reject(new McplRequestError(
-              `MCPL server "${config.id}" initialize error: ${said || saidNothing}`,
-              'error-response',
-              redactedData((msg.error as { data?: unknown }).data, redact),
-            ));
+            reject(code === UNSUPPORTED_PROTOCOL_VERSION_CODE
+              ? protocolVersionRejection(config, { code, message, data }, redact)
+              : new McplRequestError(
+                `MCPL server "${config.id}" initialize error: ${said || saidNothing}`,
+                'error-response',
+                redactedData(data, redact),
+              ));
             try {
               console.error(
-                `MCPL server "${config.id}" answered initialize with error ${loggedCode(code, redact)}: ` +
-                logValueRedacted(message, redact),
+                `MCPL server "${config.id}" answered initialize with error` +
+                (code === undefined ? '' : ` ${loggedCode(code, redact)}`) +
+                `: ${bare ? logValueRedacted(answer, redact) : message === undefined || message === null ? 'no message' : logValueRedacted(message, redact)}` +
+                (hasData ? ` data=${logValueRedacted(data, redact)}` : ''),
               );
             } catch { /* a host's logger threw: the handshake is already settled */ }
             return;

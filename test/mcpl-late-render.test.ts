@@ -80,6 +80,18 @@ test('a late push/render error is recorded as a late-render with its code and me
   assert.deepEqual(empty.recorded(), [lateRender]);
 });
 
+for (const [shape, error, expected] of [
+  ['no message', { code: -32603 }, '[-32603] no message'],
+  ['a blank message', { code: -32603, message: '  ' }, '[-32603] no message'],
+  ['an object message', { code: -32603, message: { a: 1 } }, "[-32603] message wasn't text"],
+] as const) {
+  test(`a late error with ${shape} is recorded without claiming more or less than was said`, async (t) => {
+    const { answerLate, recorded } = await timedOutRender(t);
+    answerLate({ error });
+    assert.deepEqual(recorded(), [{ ...lateRender, error: expected }]);
+  });
+}
+
 test("a late error's text is recorded with its control characters replaced, cut to 500 code points", async (t) => {
   const { answerLate, recorded } = await timedOutRender(t);
   answerLate({ error: { code: -32603, message: `line one\nline two\u202e${'x'.repeat(600)}` } });

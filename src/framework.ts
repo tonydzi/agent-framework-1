@@ -1094,7 +1094,7 @@ import {
 import { SuppressionReview, type ReviewRuleInfo, type SuppressionReviewSummary } from './gate/suppression-review.js';
 import { EPHEMERAL_USAGE_NAME, UsageTracker, persistedUsageProblem, type PersistedUsageState } from './usage/usage-tracker.js';
 import type { SessionUsageSnapshot, UsageUpdatedEvent } from './usage/types.js';
-import { McplRequestError, McplUnreapedLaunchError, stderrTailOf, toolsetDeclarationsOf, withStderr, type McplConnectionCloseInfo, type McplNoGrantEnd, type McplNoGrantRefusal, type McplServerConnection } from './mcpl/server-connection.js';
+import { McplRequestError, McplUnreapedLaunchError, stderrTailOf, toolsetDeclarationsOf, wireMessageKind, withStderr, type McplConnectionCloseInfo, type McplNoGrantEnd, type McplNoGrantRefusal, type McplServerConnection } from './mcpl/server-connection.js';
 import { ToolsetHub, TOOLSETS_MODULE, META_TOOL_NAMES, type ToolsetController } from './mcpl/toolset-host.js';
 import { HostPresentation, BUILTIN_TOOLSET, type HostActTarget } from './host-presentation.js';
 import { isEmptyChange, type Presence } from './mcpl/tool-presence.js';
@@ -4677,6 +4677,13 @@ function isLegacyFamily(config: McplServerConfig): boolean {
   } catch {
     return false;
   }
+}
+
+/** The message part of a late error's record. */
+function lateErrorText(message: unknown): string {
+  const kind = wireMessageKind(message);
+  if (kind === 'text') return message as string;
+  return kind === 'none' ? 'no message' : "message wasn't text";
 }
 
 export class AgentFramework {
@@ -41397,14 +41404,15 @@ export class AgentFramework {
     }) => {
       // A late JSON-RPC error is recorded as `[code] message`, the message
       // only when it's a string (`no message` when it's missing or blank,
-      // `message wasn't text` for a value that isn't text, so the record never
-      // claims the server said nothing when it said something): redacted as the server's text, as an on-time
-      // answer's record is, and then bounded with its control characters
+      // `message wasn't text` for a value that isn't text, so the record
+      // never claims the server said nothing when it said something):
+      // redacted as the server's text, as an on-time answer's record is, and
+      // then bounded with its control characters
       // replaced, since the server wrote it. Redacting first keeps a
       // credential the cut or a replaced character would split whole for the
       // redactor.
       const error = info.error === undefined ? {} : {
-        error: boundedForLog(recorded(`[${describeCause(info.error.code)}] ${typeof info.error.message === 'string' ? (info.error.message.trim() ? info.error.message : 'no message') : info.error.message === undefined || info.error.message === null ? 'no message' : "message wasn't text"}`), 500),
+        error: boundedForLog(recorded(`[${describeCause(info.error.code)}] ${lateErrorText(info.error.message)}`), 500),
       };
       // A push/render answered after its timeout, when the batch's fallback
       // was already materialized: RFC-006's audit records the discarded

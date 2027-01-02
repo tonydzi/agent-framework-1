@@ -458,10 +458,58 @@ process.stdin.on('data', (chunk) => {
   }
 });
 
+// R2-3, R2-4, R2-5: whatever the server did say reaches the log line, and a
+// logger that throws doesn't leave the handshake unsettled.
+for (const [shape, error, expected, inLog] of [
+  ['detail only in data', { code: -32603, message: '', data: { detail: 'quota exceeded' } },
+    'the server sent data but no message, so it is in the log (code -32603)', ['-32603', 'quota']],
+  ['a bare string', 'quota exceeded', "the server's error message wasn't text, so it is in the log", ['quota']],
+  ['a bare number', 42, "the server's error message wasn't text, so it is in the log", ['42']],
+  ['an array', ['quota'], "the server's error message wasn't text, so it is in the log", ['quota']],
+  ['detail only in data on -32022', { code: -32022, data: { why: 'quota' } }, 'sent data but no message, so it is in the log', ['quota']],
+  ['an object message on -32022', { code: -32022, message: { why: 'quota' } }, "its message wasn't text, so it is in the log", ['quota']],
+] as const) {
+  for (const loggerThrows of [false, true]) {
+    test(`an initialize error with ${shape} is logged${loggerThrows ? ', and a throwing logger is survived' : ''}`, { timeout: 30_000 }, async () => {
+      const server = String.raw`
+let input = '';
+process.stdin.on('data', (chunk) => {
+  input += chunk;
+  let end;
+  while ((end = input.indexOf('\n')) >= 0) {
+    const request = JSON.parse(input.slice(0, end));
+    input = input.slice(end + 1);
+    if (request.method === 'initialize') {
+      process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:request.id, error:${JSON.stringify(error)}}) + '\n');
+    }
+  }
+});
+`;
+      const lines: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => {
+        lines.push(args.map(String).join(' '));
+        if (loggerThrows) throw new Error('logger down');
+      };
+      try {
+        await assert.rejects(
+          McplServerConnection.connect({ id: 'init-said', command: process.execPath, args: ['-e', server] }, { version: '0.5' }),
+          (thrown: unknown) => (thrown as Error).message.includes(expected),
+        );
+      } finally {
+        console.error = original;
+      }
+      const logged = lines.find((l) => l.includes('answered initialize with error')) ?? '';
+      for (const part of inLog) assert.ok(logged.includes(part), logged);
+      assert.ok(!logged.includes('undefined'), logged);
+    });
+  }
+}
+
 // R1-2: a version refusal with no message doesn't read `(undefined)`.
 for (const [shape, error, expected] of [
   ['no message', { code: -32022 }, '(the server gave no reason)'],
-  ['an object message', { code: -32022, message: { a: 1 } }, '(the server gave no reason)'],
+  ['an object message', { code: -32022, message: { a: 1 } }, "(its message wasn't text, so it is in the log)"],
   ['a string message', { code: -32022, message: 'too old' }, '(too old)'],
 ] as const) {
   test(`a -32022 refusal with ${shape} reads as its reason or says there's none`, { timeout: 30_000 }, async () => {
